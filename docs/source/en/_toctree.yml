@@ -26,6 +26,8 @@
       title: Exporting to production
     - local: modular_transformers
       title: Contributing a new model to Transformers
+    - local: new_vlm
+      title: Add a vision language model
     - local: add_new_model
       title: Legacy model contribution
     - local: auto_docstring
