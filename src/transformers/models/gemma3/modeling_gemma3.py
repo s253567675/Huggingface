@@ -1144,6 +1144,7 @@ class Gemma3ForConditionalGeneration(Gemma3PreTrainedModel, GenerationMixin):
 
 class Gemma3ForSequenceClassification(GenericForSequenceClassification, Gemma3PreTrainedModel): ...
 
+
 class Gemma3TextForSequenceClassification(GenericForSequenceClassification, Gemma3PreTrainedModel):
     """
     Gemma3TextForSequenceClassification is a text-only sequence classification model that works with Gemma3TextConfig.
