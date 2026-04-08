@@ -323,8 +323,8 @@ class EsmSelfAttention(nn.Module):
         encoder_attention_mask: torch.FloatTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor]:
-        batch_size, seq_length = hidden_states.shape[:-1]
-        hidden_shape = (batch_size, seq_length, -1, self.attention_head_size)
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.attention_head_size)
 
         query_layer = self.query(hidden_states).view(hidden_shape).transpose(1, 2)
 
@@ -358,7 +358,7 @@ class EsmSelfAttention(nn.Module):
             **kwargs,
         )
 
-        attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         return attn_output, attn_weights
 
 
@@ -657,8 +657,6 @@ class EsmModel(EsmPreTrainedModel):
             encoder_attention_mask=encoder_attention_mask,
             embedding_output=inputs_embeds,
             encoder_hidden_states=encoder_hidden_states,
-            # There is no real logic for decoder generation, creating values on the fly
-            cache_position=torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device),
             past_key_values=None,
         )
 
@@ -684,7 +682,6 @@ class EsmModel(EsmPreTrainedModel):
         encoder_attention_mask,
         embedding_output,
         encoder_hidden_states,
-        cache_position,
         past_key_values,
     ):
         if self.config.is_decoder:
@@ -692,7 +689,6 @@ class EsmModel(EsmPreTrainedModel):
                 config=self.config,
                 inputs_embeds=embedding_output,
                 attention_mask=attention_mask,
-                cache_position=cache_position,
                 past_key_values=past_key_values,
             )
         else:
