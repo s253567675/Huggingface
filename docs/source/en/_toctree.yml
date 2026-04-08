@@ -25,7 +25,7 @@
     - local: serialization
       title: Exporting to production
     - local: modular_transformers
-      title: Contributing a new model to Transformers
+      title: Add a model with modular transformers
     - local: add_new_model
       title: Legacy model contribution
     - local: auto_docstring
