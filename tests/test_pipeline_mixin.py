@@ -177,11 +177,10 @@ class PipelineTesterMixin:
 
         for model_architecture in model_architectures:
             model_arch_name = model_architecture.__name__
-            model_type = model_architecture.config_class.model_type
-
             if model_arch_name not in tiny_model_summary:
                 continue
 
+            model_type = model_architecture.config_class.model_type
             tokenizer_names = tiny_model_summary[model_arch_name]["tokenizer_classes"]
 
             # Sort image processors and feature extractors from tiny-models json file
