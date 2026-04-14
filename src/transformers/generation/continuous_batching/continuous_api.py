@@ -257,8 +257,10 @@ class ContinuousBatchProcessor:
     def _ensure_decode_fast_path_is_available(self) -> None:
         """Ensures the decode fast path is available. If it is not, set the max blocks per request to 0."""
         if self.cache.max_blocks_per_request > 0:
-            # NOTE: block table should be available with FA2 and FA3, but there seems to be an issue with FA2 atm
-            if is_flash_attention_requested(self.config, version=3):
+            # flash_attn_with_kvcache underpins the paged decode fast path for both FA2 and FA3.
+            if is_flash_attention_requested(self.config, version=2) or is_flash_attention_requested(
+                self.config, version=3
+            ):
                 flash_attn_with_kvcache = lazy_import_paged_flash_attention(self.config._attn_implementation)[1]
                 conditions = [
                     self.cache.num_sliding_attention_groups == 0,  # TODO: add support for sliding window layers
@@ -274,7 +276,7 @@ class ContinuousBatchProcessor:
             else:
                 logger.warning(
                     f"Although {self.cache.max_blocks_per_request = }, the decode fast path is not available "
-                    f"because the attention implementation is not FA3. Got {self.config._attn_implementation = }."
+                    f"because the attention implementation is not FA2/FA3. Got {self.config._attn_implementation = }."
                 )
                 self.cache.max_blocks_per_request = 0
 
@@ -522,7 +524,9 @@ class ContinuousBatchProcessor:
 
         # Otherwise, we use create or replay the graph (cuda is available in this path)
         else:
-            graph = self.inputs_and_outputs.get_graph()
+            graph = self.inputs_and_outputs.get_graph(
+                batch_data, self.q_padding_interval_size, self.kv_padding_interval_size
+            )
             # Case: the graph already exists, so we replay it
             if graph is not None:
                 with torch.cuda.stream(compute_stream):
@@ -530,12 +534,12 @@ class ContinuousBatchProcessor:
             # Otherwise, the graph does not exist, so we create it
             else:
                 args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
-                self.capture_graph(forward_fn, compute_stream, *args)
+                self.capture_graph(forward_fn, compute_stream, batch_data, *args)
 
         # In any case, we transfer the outputs to the host
         self.inputs_and_outputs.retrieve_device_outputs()
 
-    def capture_graph(self, forward_fn: Any, compute_stream: torch.cuda.Stream, *args) -> None:
+    def capture_graph(self, forward_fn: Any, compute_stream: torch.cuda.Stream, batch_data: dict, *args) -> None:
         # Warmup (ensures the right result is computed before capturing the graph)
         with torch.cuda.stream(compute_stream):
             forward_fn(*args)
@@ -547,7 +551,9 @@ class ContinuousBatchProcessor:
         with torch.cuda.graph(graph, stream=compute_stream, pool=self.graph_pool, capture_error_mode="thread_local"):
             forward_fn(*args)
         # Store
-        self.inputs_and_outputs.set_graph(graph)
+        self.inputs_and_outputs.set_graph(
+            graph, batch_data, self.q_padding_interval_size, self.kv_padding_interval_size
+        )
 
     @traced
     def _forward_process_and_sample(
@@ -666,7 +672,7 @@ class ContinuousBatchProcessor:
                 forward_fn = self._compiled_varlen or self._forward_process_and_sample
                 forward_fn_args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
                 if self.use_cuda_graph:
-                    self.capture_graph(forward_fn, compute_stream, *forward_fn_args)
+                    self.capture_graph(forward_fn, compute_stream, batch_data, *forward_fn_args)
                 else:
                     with torch.cuda.stream(compute_stream):
                         forward_fn(*forward_fn_args)
@@ -704,7 +710,7 @@ class ContinuousBatchProcessor:
                     forward_fn = self._compiled_decode or self._forward_process_and_sample
                     forward_fn_args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
                     if self.use_cuda_graph:
-                        self.capture_graph(forward_fn, compute_stream, *forward_fn_args)
+                        self.capture_graph(forward_fn, compute_stream, batch_data, *forward_fn_args)
                     else:
                         with torch.cuda.stream(compute_stream):
                             forward_fn(*forward_fn_args)

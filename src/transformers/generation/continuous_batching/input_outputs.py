@@ -26,7 +26,7 @@ from ...utils.metrics import traced
 from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .requests import TMP_TOKEN_ID, FutureRequestState, logger
-from .utils import CudaGraphBuffer, aligned_divide, attn_mask_is_needed, build_attention_mask
+from .utils import CudaGraphBuffer, aligned_divide, attn_mask_is_needed, build_attention_mask, pad_to_interval
 
 
 @dataclass
@@ -483,8 +483,7 @@ class ContinuousBatchingIOs:
         # some models like Qwen3-4B-Instruct-2507, if we don't include these tokens in cumulative_seqlens_q, there are
         # some NaNs in the output logits even for non-padded tokens.
         if use_padding:
-            self.max_seqlen_q = max(self.max_seqlen_q, q_size - self.total_seqlen_q)
-            kwargs.max_seqlen_q = self.max_seqlen_q
+            kwargs.max_seqlen_q = max(kwargs.max_seqlen_q, q_size - self.total_seqlen_q)
             self.cumulative_seqlens_q[self.true_batch_size + 1 :] = q_size
             # FIXME: is there another way to avoid this? It has a very slight impact on performance (~5 tok/s)
 
@@ -531,16 +530,79 @@ class ContinuousBatchingIOs:
         return 3 tensors to have the same interface as when using async batching."""
         return self.carry_over_ids, self.output_ids, self.output_ids
 
-    def get_graph(self) -> torch.cuda.CUDAGraph | None:
-        graph = self.graphs.get_graph(self.num_q_tokens, self.max_kv_read)
+    def get_graph_signature(
+        self,
+        batch_data: dict[str, Any],
+        q_padding_interval_size: int = 0,
+        kv_padding_interval_size: int = 0,
+    ) -> tuple[Any, ...]:
+        """Return the CUDA graph signature for the current batch.
+
+        Continuous batching pads tensor inputs to static shapes for CUDA graph replay, but FA-style kernels also depend
+        on non-tensor integer kwargs such as `max_seqlen_q` and `max_seqlen_k`. Reusing a graph across batches that
+        share padded `(Q, KV)` sizes but differ on those integers can replay kernels with stale launch parameters.
+        """
+        q_tokens = self.num_q_tokens
+        max_kv_read = self.max_kv_read
+        max_seqlen_q = batch_data["max_seqlen_q"]
+        max_seqlen_k = batch_data["max_seqlen_k"]
+        if q_padding_interval_size > 0 and not self.use_block_table:
+            max_seqlen_q = pad_to_interval(max_seqlen_q, q_padding_interval_size, q_tokens)
+        max_kv_total = max_kv_read + q_tokens
+        if self.use_block_table:
+            max_seqlen_k_signature = (
+                tuple((layer_type, 1) for layer_type in max_seqlen_k) if isinstance(max_seqlen_k, dict) else 1
+            )
+        else:
+            max_seqlen_k_signature = (
+                tuple(
+                    (
+                        layer_type,
+                        pad_to_interval(max_seqlen_k[layer_type], kv_padding_interval_size, max_kv_total)
+                        if kv_padding_interval_size > 0
+                        else max_seqlen_k[layer_type],
+                    )
+                    for layer_type in max_seqlen_k
+                )
+                if isinstance(max_seqlen_k, dict)
+                else (
+                    pad_to_interval(max_seqlen_k, kv_padding_interval_size, max_kv_total)
+                    if kv_padding_interval_size > 0
+                    else max_seqlen_k
+                )
+            )
+        return (
+            "decode_fast_path" if self.use_block_table else "varlen",
+            q_tokens,
+            max_kv_read,
+            1 if self.use_block_table else max_seqlen_q,
+            max_seqlen_k_signature,
+        )
+
+    def get_graph(
+        self,
+        batch_data: dict[str, Any],
+        q_padding_interval_size: int = 0,
+        kv_padding_interval_size: int = 0,
+    ) -> torch.cuda.CUDAGraph | None:
+        graph_signature = self.get_graph_signature(batch_data, q_padding_interval_size, kv_padding_interval_size)
+        graph = self.graphs.get_graph(graph_signature)
         # If this point is reached, it means the next step will be a new graph capture
         if graph is None:
             self.graphs.plan_for_new_graph()
-            logger.info(f"Creating graph for {(self.num_q_tokens, self.max_kv_read) = }")
+            logger.info(f"Creating graph for {graph_signature = }")
         return graph
 
-    def set_graph(self, graph: torch.cuda.CUDAGraph) -> None:
-        self.graphs.set_graph(self.num_q_tokens, self.max_kv_read, graph)
+    def set_graph(
+        self,
+        graph: torch.cuda.CUDAGraph,
+        batch_data: dict[str, Any],
+        q_padding_interval_size: int = 0,
+        kv_padding_interval_size: int = 0,
+    ) -> None:
+        self.graphs.set_graph(
+            self.get_graph_signature(batch_data, q_padding_interval_size, kv_padding_interval_size), graph
+        )
 
 
 class HostDeviceIOPair:
@@ -663,6 +725,14 @@ class ContinuousBatchingAsyncIOs:
     def get_cumulative_seqlens(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         return self.io_pairs[self.current_pair].host_io.get_cumulative_seqlens()
 
+    @property
+    def num_q_tokens(self) -> int:
+        return self.io_pairs[self.current_pair].host_io.num_q_tokens
+
+    @property
+    def max_kv_read(self) -> int:
+        return self.io_pairs[self.current_pair].host_io.max_kv_read
+
     # The prepare_batch_tensor method also has to prepare the carry over ids
     def prepare_batch_tensors(
         self,
@@ -742,11 +812,26 @@ class ContinuousBatchingAsyncIOs:
         # The output ids are used to copy_ the infered tokens: they need to be on the device
         return self.io_pairs[self.current_pair].device_io.output_ids
 
-    def get_graph(self) -> torch.cuda.CUDAGraph | None:
-        return self.io_pairs[self.current_pair].device_io.get_graph()
+    def get_graph(
+        self,
+        batch_data: dict[str, Any],
+        q_padding_interval_size: int = 0,
+        kv_padding_interval_size: int = 0,
+    ) -> torch.cuda.CUDAGraph | None:
+        return self.io_pairs[self.current_pair].device_io.get_graph(
+            batch_data, q_padding_interval_size, kv_padding_interval_size
+        )
 
-    def set_graph(self, graph: torch.cuda.CUDAGraph) -> None:
-        self.io_pairs[self.current_pair].device_io.set_graph(graph)
+    def set_graph(
+        self,
+        graph: torch.cuda.CUDAGraph,
+        batch_data: dict[str, Any],
+        q_padding_interval_size: int = 0,
+        kv_padding_interval_size: int = 0,
+    ) -> None:
+        self.io_pairs[self.current_pair].device_io.set_graph(
+            graph, batch_data, q_padding_interval_size, kv_padding_interval_size
+        )
 
     @property
     def use_block_table(self) -> bool:

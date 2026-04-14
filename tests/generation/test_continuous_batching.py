@@ -16,6 +16,7 @@ import functools
 import gc
 import itertools
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -36,11 +37,12 @@ from transformers.generation.continuous_batching.cache import (
     PagedAttentionCache,
     PagedAttentionMemoryHandler,
     SlidingAttentionCacheAllocator,
+    default_flash_attention_max_blocks_per_request,
     group_layers_by_attn_type,
 )
 from transformers.generation.continuous_batching.cache_manager import FullAttentionCacheAllocator
 from transformers.generation.continuous_batching.continuous_api import ContinuousBatchProcessor, OutputRouter
-from transformers.generation.continuous_batching.input_outputs import build_attention_mask
+from transformers.generation.continuous_batching.input_outputs import ContinuousBatchingIOs, build_attention_mask
 from transformers.generation.continuous_batching.requests import GenerationOutput, RequestStatus
 from transformers.testing_utils import (
     require_deterministic_for_xpu,
@@ -202,6 +204,86 @@ def regular_generate(
 
 # Class for all continuous batching tests that do not require any accelerator. Usualy those test are faster to run.
 class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
+    def test_flash_attention_auto_max_blocks_per_request(self) -> None:
+        """FlashAttention auto-defaults should scale the block table with the resolved batch-token budget."""
+
+        config = SimpleNamespace(_attn_implementation="flash_attention_2")
+        self.assertEqual(default_flash_attention_max_blocks_per_request(config, 2048), 1)
+        self.assertEqual(default_flash_attention_max_blocks_per_request(config, 8192), 16)
+        self.assertEqual(
+            default_flash_attention_max_blocks_per_request(SimpleNamespace(_attn_implementation="sdpa"), 8192), 0
+        )
+
+    def test_decode_fast_path_accepts_fa2(self) -> None:
+        """FA2 should keep the block-table decode path enabled when flash_attn_with_kvcache is available."""
+
+        cache = SimpleNamespace(max_blocks_per_request=4, num_sliding_attention_groups=0)
+        processor = SimpleNamespace(cache=cache, config=SimpleNamespace(_attn_implementation="flash_attention_2"))
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch(
+                "transformers.generation.continuous_batching.continuous_api.lazy_import_paged_flash_attention",
+                return_value=(None, object()),
+            ),
+        ):
+            ContinuousBatchProcessor._ensure_decode_fast_path_is_available(processor)
+
+        self.assertEqual(cache.max_blocks_per_request, 4)
+
+    def test_cuda_graph_signature_tracks_non_tensor_runtime_args(self) -> None:
+        """CUDA graph reuse must distinguish batches that share padded tensor sizes but not FA runtime ints."""
+
+        class _DummyLogitsProcessor:
+            tensors_required = 0
+
+            def fill_defaults(self, arg_storage: torch.Tensor) -> None:
+                return None
+
+            def prepare_tensor_args(self, requests_in_batch: list[Any], arg_storage: torch.Tensor) -> None:
+                return None
+
+        config = AutoConfig.from_pretrained("HuggingFaceTB/SmolLM-1.7B", attn_implementation="flash_attention_2")
+        cache = PagedAttentionCache(
+            config=config,
+            continuous_batching_config=ContinuousBatchingConfig(block_size=16, num_blocks=8, max_batch_tokens=32),
+            device="cpu",
+        )
+        io = ContinuousBatchingIOs(
+            cache=cache,
+            config=config,
+            device=torch.device("cpu"),
+            model_dtype=torch.float16,
+            max_graphs=2,
+            return_logprobs=False,
+            logit_processor=_DummyLogitsProcessor(),
+        )
+
+        io.use_block_table = False
+        io.num_q_tokens = 16
+        io.max_kv_read = 32
+        base_batch_data = {"max_seqlen_q": 7, "max_seqlen_k": dict.fromkeys(io.max_seqlen_k, 19)}
+        base_signature = io.get_graph_signature(base_batch_data)
+
+        self.assertNotEqual(
+            base_signature,
+            io.get_graph_signature({"max_seqlen_q": 11, "max_seqlen_k": base_batch_data["max_seqlen_k"]}),
+            "Graph signature should change when max_seqlen_q changes under the same padded Q/KV sizes.",
+        )
+
+        self.assertNotEqual(
+            base_signature,
+            io.get_graph_signature({"max_seqlen_q": 7, "max_seqlen_k": dict.fromkeys(io.max_seqlen_k, 23)}),
+            "Graph signature should change when max_seqlen_k changes under the same padded Q/KV sizes.",
+        )
+
+        io.use_block_table = True
+        self.assertNotEqual(
+            base_signature,
+            io.get_graph_signature(base_batch_data),
+            "Graph signature should change when switching between varlen and decode-fast-path batches.",
+        )
+
     @parameterized.expand(
         [
             (None, None, "0"),
