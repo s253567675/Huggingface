@@ -75,6 +75,11 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "pp_chart2table": "llava",
     "gemma3n_text": "qwen3_5_text",
     "qwen3_5_moe_text": "qwen3_5_text",
+    "altclip_vision_model": "clip_vision_model",
+    "clipseg_vision_model": "clip_vision_model",
+    "chinese_clip_vision_model": "clip_vision_model",
+    "siglip2_vision_model": "clip_vision_model",
+    "siglip_vision_model": "clip_vision_model",
 }
 
 
@@ -82,6 +87,16 @@ def _build_checkpoint_conversion_mapping():
     mapping = {
         "altclip": [
             WeightRenaming(source_patterns=r"layer\.", target_patterns="layers."),
+        ],
+        # Delete prefix when used in VLMs. Note that it doesn't add back the prefix when saving
+        # Regex isn't powerful enough to inject back `vision_model` between arbitrary strings
+        # Since lookbehinds aren't safe enough and we can't write all patterns, the target is an
+        # almost unmatchable regex (i doubt any sd has `/` char), So we NEVER revert back, even accidentally
+        "clip_vision_model": [
+            WeightRenaming(
+                source_patterns=r"(?<=\.)vision_model\.(.+)$",
+                target_patterns=r"(?<=\/)\1(?<=\/)",
+            ),
         ],
         "llava": [
             WeightRenaming(source_patterns=r"^language_model.model", target_patterns="model.language_model"),
