@@ -532,7 +532,7 @@ class TimesFm2_5ModelForPrediction(TimesFmModelForPrediction):
     @auto_docstring
     def forward(
         self,
-        past_values: Sequence[torch.Tensor],
+        past_values: Sequence[torch.Tensor] | torch.Tensor,
         window_size: int | None = None,
         future_values: torch.Tensor | None = None,
         forecast_context_len: int | None = None,
@@ -556,16 +556,26 @@ class TimesFm2_5ModelForPrediction(TimesFmModelForPrediction):
             `config.force_flip_invariance`.
         """
         forecast_context_len = forecast_context_len or self.context_len
-        device = past_values[0].device
+        is_tensor = isinstance(past_values, torch.Tensor) and past_values.ndim == 2
 
-        inputs = [ts[-forecast_context_len:] for ts in past_values]
-        input_min = torch.min(torch.stack([torch.min(ts) for ts in inputs]))
+        if is_tensor:
+            device = past_values.device
+            inputs = past_values[:, -forecast_context_len:]
+            input_min = inputs.min()
+        else:
+            device = past_values[0].device
+            inputs = [ts[-forecast_context_len:] for ts in past_values]
+            input_min = torch.min(torch.stack([torch.min(ts) for ts in inputs]))
 
         if window_size is not None:
-            new_inputs: list[torch.Tensor] = []
-            for ts in inputs:
-                new_inputs.extend(self._timesfm_moving_average(ts, window_size))
-            inputs = new_inputs
+            if is_tensor:
+                trend, residual = self._timesfm2_5_moving_average(inputs, window_size)
+                inputs = torch.stack([trend, residual], dim=1).view(2 * inputs.shape[0], -1)
+            else:
+                new_inputs: list[torch.Tensor] = []
+                for ts in inputs:
+                    new_inputs.extend(self._timesfm2_5_moving_average(ts, window_size))
+                inputs = new_inputs
 
         if truncate_negative is None:
             truncate_negative = self.config.infer_is_positive
